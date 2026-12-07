@@ -214,6 +214,43 @@ def format_byte_size(size_bytes: int) -> str:
     return f'{size_bytes} B'
 
 
+def finish_summary(rows, saved_bytes) -> str:
+    """One line for the end of a batch: what happened, and the space saved."""
+    finished = skipped = failed = other = 0
+    for row in rows or []:
+        if not isinstance(row, dict):
+            other += 1
+            continue
+        status = str(row.get('status') or '')
+        if status in ('Original deleted', 'Ready to delete'):
+            finished += 1
+        elif status == 'Skipped':
+            skipped += 1
+        elif status == 'Failed':
+            failed += 1
+        else:
+            other += 1
+    parts = []
+    if finished:
+        noun = 'file' if finished == 1 else 'files'
+        parts.append(f'{finished} {noun} finished')
+    if skipped:
+        parts.append(f'{skipped} skipped')
+    if failed:
+        parts.append(f'{failed} failed')
+    if other:
+        parts.append(f'{other} not finished')
+    if not parts:
+        parts.append('no files finished')
+    try:
+        saved = int(saved_bytes or 0)
+    except (TypeError, ValueError):
+        saved = 0
+    if saved < 0:
+        saved = 0
+    return f"Complete. {', '.join(parts)}. Saved about {format_byte_size(saved)}."
+
+
 def format_clock(seconds: float) -> str:
     if seconds is None or math.isnan(seconds) or seconds < 0:
         seconds = 0

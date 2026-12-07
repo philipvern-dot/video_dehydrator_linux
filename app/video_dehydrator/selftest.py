@@ -25,7 +25,7 @@ from .engine import (
     FAULT_ISSUE_URL, fault_issue_request, format_fault_report, useful_handbrake_lines,
     harmless_decode_note, make_fault_record, merge_fault, merge_skip_row, over_band_id, remaining_estimate,
     audio_samples_per_packet, duration_basis, frame_seconds, job_view_height, packet_span_sec, presentation_count,
-    space_saved_bytes, trailing_ac3_note, over_ratio, owned_plexignore_text,
+    finish_summary, space_saved_bytes, trailing_ac3_note, over_ratio, owned_plexignore_text,
     plexignore_lines, remembered_skip, set_budget_picks, size_skip_reason, target_kbps,
 )
 from .helptext import SECTIONS
@@ -253,7 +253,7 @@ def test_rules():
     }
     check(linux_update_offer(elsewhere, '1.0.9.5') is None, 'an archive from another site is not installed')
     check(clean_column_widths({'File': 220, 'Size': 'wide', 'Tiny': 10}) == {'File': 220}, 'column widths keep real sizes')
-    check(app_version() == '1.1.3.3', 'app version')
+    check(app_version() == '1.1.3.4', 'app version')
     window_row = {'source': '/shows/Episode.mkv', 'path': '/shows/Episode.mkv', 'status': 'Bloated', 'audio': ['aac']}
     worker_row = encode_row_snapshot(window_row)
     worker_row['status'] = 'Converting'
@@ -271,6 +271,17 @@ def test_rules():
     check(batch_count_text(120, 100) == '100/100', 'batch count stays within the batch')
     guide = '\n'.join(body for _title, body in SECTIONS)
     check('4/100 means this batch has started file 4 of 100' in guide, 'guide batch count')
+    check('the status line says Complete' in guide, 'guide complete summary')
+    one = finish_summary([
+        {'status': 'Original deleted'},
+        {'status': 'Skipped'},
+        {'status': 'Failed'},
+        {'status': 'Converting'},
+    ], 1024)
+    check(one == 'Complete. 1 file finished, 1 skipped, 1 failed, 1 not finished. Saved about 1 KiB.', 'complete summary names each result')
+    many = finish_summary([{'status': 'Ready to delete'}, {'status': 'Original deleted'}], 2 * 1024 * 1024 * 1024)
+    check(many == 'Complete. 2 files finished. Saved about 2.00 GiB.', 'complete summary counts a held original as finished')
+    check(finish_summary([], 0) == 'Complete. no files finished. Saved about 0 B.', 'complete summary of an empty batch')
     check('Faulty source file stays off until a file fails' in guide, 'guide fault button')
     check('Drag a column edge to change its width' in guide, 'guide column width')
     check('each file has its own bar' in guide, 'guide per-file bars')
@@ -881,6 +892,30 @@ def test_encode_child():
         check(child_row['status'] == 'Failed', 'an unread file was not marked failed')
         check(any(event[0] == 'fault' for event in child.events), 'an unread file did not report a fault')
         check(open(source_path, 'rb').read() == b'original-bytes', 'an unread file changed the original')
+
+        from .filejob import encode_is_quiet
+        check(not encode_is_quiet(1000, True, False, 15, 60), 'a growing encode is not stalled')
+        check(not encode_is_quiet(14, False, False, 15, 60), 'an encode inside the quiet limit keeps going')
+        check(encode_is_quiet(15, False, False, 15, 60), 'a quiet encode is stalled')
+        check(not encode_is_quiet(15, False, True, 15, 60), 'the end check can stay quiet longer than an encode')
+        check(encode_is_quiet(60, False, True, 15, 60), 'a quiet end check is stalled')
+        quiet = Lane({
+            'ffprobe': missing, 'ffmpeg': missing, 'handbrake': missing,
+        })
+        quiet._child_argv = [sys.executable, '-c', 'import time; time.sleep(60)']
+        quiet._stall_encode_sec = 0.8
+        quiet_row = {
+            'source': source_path, 'path': source_path, 'status': 'Converting',
+            'checked': True, 'width': 320, 'height': 240, 'name': 'movie.mkv',
+        }
+        started = time.perf_counter()
+        check(run_isolated_file(quiet, quiet_row) is None, 'a quiet encode was sent back to the queue')
+        elapsed = time.perf_counter() - started
+        check(elapsed < 8, f'a quiet encode kept the batch waiting for {elapsed:.2f}s')
+        check(quiet_row['status'] == 'Failed', 'a quiet encode was not marked failed')
+        check(open(source_path, 'rb').read() == b'original-bytes', 'a quiet encode changed the original')
+        quiet_notes = [event[1][0] for event in quiet.events if event[0] == 'activity' and len(event) > 1 and event[1]]
+        check(any('stopped responding' in text for text in quiet_notes), 'a quiet encode did not say it stopped responding: ' + repr(quiet_notes))
         log_after = log_path.read_bytes() if log_path.is_file() else None
         check(log_before == log_after, 'the encode child wrote the convert log')
     finally:

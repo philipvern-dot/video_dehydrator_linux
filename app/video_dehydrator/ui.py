@@ -35,7 +35,7 @@ from .engine import (
     LINUX_DOWNLOAD_PREFIX, LINUX_RELEASES, linux_release_asset, linux_release_is_update,
     apply_encode_snapshot, encoder_name, encode_row_snapshot, estimated_savings_bytes, force_convertible, force_video_paths,
     FAULT_ISSUE_URL, fault_issue_request, format_fault_report,
-    format_budget_gib, format_byte_size, format_clock, format_eta_text, format_force_report, format_remaining_time,
+    format_budget_gib, format_byte_size, format_clock, format_eta_text, finish_summary, format_force_report, format_remaining_time,
     format_over_ratio, format_rate,
     lane_bar_text, lane_pass_name, job_view_height,
     is_video_file, FIND_LIMITS,
@@ -676,6 +676,7 @@ class ConvertWorker(threading.Thread):
             'cancelled': self.cancel.is_set() or failed,
             'stopped_after': self._stopped and not self.cancel.is_set() and not failed,
             'batch': self.batch,
+            'summary': finish_summary(self.rows, self.saved),
         })
 
     def _run_lanes(self):
@@ -1971,6 +1972,8 @@ class MainWindow(QMainWindow):
         self.batch_count.setVisible(True)
 
     def convert_finished(self, payload):
+        if self.work != 'encode':
+            return
         self.work = 'idle'
         self.awake.stop()
         self.set_lanes([])
@@ -1983,7 +1986,6 @@ class MainWindow(QMainWindow):
         self.saved_bytes = payload['saved']
         self._sync_pending()
         self.refill()
-        opened_steps = self.show_recycle_problems(payload['book'])
         if payload.get('stopped_after') and not payload.get('cancelled'):
             self.status.setText('Stopped after the current file')
             self.log('Stopped after the current file. The computer stays on.', 'text')
@@ -1991,7 +1993,11 @@ class MainWindow(QMainWindow):
             self.status.setText('Convert stopped')
             self.log('Convert stopped. The computer stays on.', 'text')
         else:
-            self.status.setText(f"Finished. Saved about {format_byte_size(self.saved_bytes)}.")
+            text = payload.get('summary') or f"Complete. Saved about {format_byte_size(self.saved_bytes)}."
+            self.status.setText(text)
+            self.log(text, 'ok')
+        opened_steps = self.show_recycle_problems(payload['book'])
+        if not payload.get('cancelled') and not payload.get('stopped_after'):
             if self.shutdown.isChecked() and opened_steps:
                 self.log('The manual steps are open, so the computer stays on.', 'text')
             elif self.shutdown.isChecked():
@@ -2057,6 +2063,18 @@ class MainWindow(QMainWindow):
                 self._convert_timer.stop()
                 self.convert_finished(payload[0])
                 return
+        # The batch thread can die without posting done. The window used to
+        # stay on Converting. Finish from the rows it still holds.
+        if self.work == 'encode' and not worker.is_alive() and worker.events.empty():
+            self._convert_timer.stop()
+            self.convert_finished({
+                'book': worker.book,
+                'skips': list(worker.skips),
+                'saved': worker.saved,
+                'cancelled': bool(worker.cancel.is_set()),
+                'stopped_after': bool(worker._stopped) and not worker.cancel.is_set(),
+                'summary': finish_summary(worker.rows, worker.saved),
+            })
 
     def on_file_update(self, row):
         apply_encode_snapshot(self.rows, row)

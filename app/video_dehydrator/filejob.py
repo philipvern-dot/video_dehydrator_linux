@@ -35,7 +35,13 @@ from .store import append_convert_log
 # After a stop signal, wait long enough for HandBrake to exit and the file
 # cleanup to finish, then kill the process group.
 STOP_WAIT_SEC = 20
+# HandBrake can reach the end of a file and then never exit. The lane used
+# to wait on that process, so the window stayed on Converting after the
+# batch had otherwise finished. No reports and no new output means it is stuck.
+ENCODE_STALL_SEC = 15 * 60
+CHECK_STALL_SEC = 60 * 60
 _STDOUT_DONE = object()
+_SIZE_UNSET = object()
 
 
 def reset_clock(slot) -> None:
@@ -137,9 +143,31 @@ class PipeHost:
         self._slot_obj = ReportingSlot(self._emit)
         self.book = RecycleBook()
         self.saved = 0
+        self._phase = 'encode'
+        self._stop_heartbeat = threading.Event()
+        self._heartbeat = None
 
     def _slot(self):
         return self._slot_obj
+
+    def start_heartbeat(self) -> None:
+        """Tell the parent the end check is still moving.
+
+        The thread stays quiet during the encode. Encode progress already
+        comes from HandBrake. A stuck encode must not look alive.
+        """
+        if self._heartbeat is not None:
+            return
+        self._heartbeat = threading.Thread(target=self._beat, name='vd-file-beat', daemon=True)
+        self._heartbeat.start()
+
+    def stop_heartbeat(self) -> None:
+        self._stop_heartbeat.set()
+
+    def _beat(self) -> None:
+        while not self._stop_heartbeat.wait(30):
+            if self._phase == 'check':
+                self._emit({'op': 'heartbeat'})
 
     def _reset_clock(self):
         reset_clock(self._slot_obj)
@@ -378,6 +406,8 @@ def encode_file(host, row):
         return
     host._remember_finished()
     host._slot().checking = True
+    if hasattr(host, '_phase'):
+        host._phase = 'check'
     host._set_progress(host._slot().percent, force=True)
     host._emit_eta()
     remove_hold_busy_marker(plan)
@@ -472,15 +502,19 @@ def _child_main() -> int:
     cancel = threading.Event()
     _install_cancel(cancel)
     host = PipeHost(job, cancel)
+    host.start_heartbeat()
     row = job.get('row') or {}
-    outcome = encode_file(host, row)
-    host._emit({
-        'op': 'result',
-        'outcome': outcome or '',
-        'saved': host.saved,
-        'book': list(host.book.rows),
-        'row': wire_row(row),
-    })
+    try:
+        outcome = encode_file(host, row)
+        host._emit({
+            'op': 'result',
+            'outcome': outcome or '',
+            'saved': host.saved,
+            'book': list(host.book.rows),
+            'row': wire_row(row),
+        })
+    finally:
+        host.stop_heartbeat()
     return 0
 
 
@@ -624,6 +658,48 @@ def _stderr_text(bucket) -> str:
         return bucket['text']
 
 
+def encode_is_quiet(silent_sec, grew, checking, encode_limit=ENCODE_STALL_SEC, check_limit=CHECK_STALL_SEC) -> bool:
+    """True when an encode has stopped talking and stopped writing.
+
+    The end check is allowed to stay quiet for longer. A file that is still
+    growing is not stuck, even when its progress lines have paused.
+    """
+    if grew:
+        return False
+    try:
+        silent = float(silent_sec)
+        encode_limit = float(encode_limit)
+        check_limit = float(check_limit)
+    except (TypeError, ValueError):
+        return False
+    limit = check_limit if checking else encode_limit
+    if silent < 0 or limit <= 0:
+        return False
+    return silent >= limit
+
+
+def _output_size(path: str):
+    if not path:
+        return None
+    try:
+        if os.path.isfile(path):
+            return os.path.getsize(path)
+    except OSError:
+        return None
+    return None
+
+
+def _close_child_pipes(proc) -> None:
+    for name in ('stdin', 'stdout', 'stderr'):
+        pipe = getattr(proc, name, None)
+        if pipe is None:
+            continue
+        try:
+            pipe.close()
+        except OSError:
+            pass
+
+
 def abandon_file(worker, row, log_text='') -> None:
     """Mark one file failed after its process died. The original stays."""
     source = ''
@@ -644,21 +720,23 @@ def abandon_file(worker, row, log_text='') -> None:
     except Exception as exc:
         extra = str(exc)
         log_text = (log_text + '\n' + extra).strip() if log_text else extra
+    reason = 'The encode stopped.'
+    if log_text and 'stopped responding' in log_text:
+        reason = 'The encode stopped responding.'
     if isinstance(row, dict):
         row['status'] = 'Failed'
         row['checked'] = True
-        row['reason'] = 'The encode stopped.'
+        row['reason'] = reason
     if source:
         append_convert_log(
-            'FAIL', 'The encode stopped.', source, '', '',
+            'FAIL', reason, source, '', '',
             0, 0, 0, 0, row.get('width') if isinstance(row, dict) else None,
             row.get('height') if isinstance(row, dict) else None,
             (row.get('target') if isinstance(row, dict) else 0) or 0,
         )
-    reason = 'The encode stopped.'
     if hasattr(worker, '_note_fault'):
         worker._note_fault('encode', source, reason, handbrake_log=log_text or reason)
-    worker._post('activity', f'Failed {name}. The encode stopped. The original stayed.', 'err')
+    worker._post('activity', f'Failed {name}. {reason} The original stayed.', 'err')
     if isinstance(row, dict) and hasattr(worker, '_post_row'):
         worker._post_row(row)
 
@@ -691,6 +769,9 @@ def _run_child(worker, row, locked_pool: bool):
         abandon_file(worker, row, log_text=str(exc))
         return None
     command = [sys.executable, '-u', '-m', 'video_dehydrator.filejob']
+    custom = getattr(worker, '_child_argv', None)
+    if custom:
+        command = list(custom)
     env = os.environ.copy()
     env['PYTHONUNBUFFERED'] = '1'
     popen_kwargs = dict(
@@ -728,21 +809,69 @@ def _run_child(worker, row, locked_pool: bool):
         cancel_sent = False
         killed = False
         deadline = None
+        quiet_since = time.monotonic()
+        seen_size = _SIZE_UNSET
+        next_size_check = quiet_since
+        stall_killing = False
+        stall_deadline = None
+        gave_up = False
+        temp_path = ''
+        try:
+            source = ''
+            if isinstance(row, dict):
+                source = row.get('source') or row.get('path') or ''
+            if source:
+                temp_path = replace_plan(source).get('temp') or ''
+        except Exception:
+            temp_path = ''
+        encode_limit = getattr(worker, '_stall_encode_sec', ENCODE_STALL_SEC)
+        check_limit = getattr(worker, '_stall_check_sec', CHECK_STALL_SEC)
         while True:
+            now = time.monotonic()
             if worker.cancel.is_set() and not cancel_sent:
                 _stop_group(proc, False)
                 cancel_sent = True
-                deadline = time.monotonic() + STOP_WAIT_SEC
+                deadline = now + STOP_WAIT_SEC
             try:
                 event = pending.get(timeout=0.2)
             except queue.Empty:
                 if cancel_sent and not killed and deadline is not None and time.monotonic() >= deadline:
                     _stop_group(proc, True)
                     killed = True
+                now = time.monotonic()
+                if temp_path and now >= next_size_check:
+                    next_size_check = now + 30
+                    size = _output_size(temp_path)
+                    if seen_size is _SIZE_UNSET:
+                        seen_size = size
+                    elif size is not None and size != seen_size:
+                        seen_size = size
+                        if not stall_killing:
+                            quiet_since = now
+                checking = bool(getattr(worker._slot(), 'checking', False))
+                if (
+                    not stall_killing
+                    and not cancel_sent
+                    and encode_is_quiet(now - quiet_since, False, checking, encode_limit, check_limit)
+                ):
+                    stall_killing = True
+                    _stop_group(proc, True)
+                    stall_deadline = now + STOP_WAIT_SEC
+                if stall_killing and stall_deadline is not None and now >= stall_deadline and proc.poll() is None:
+                    gave_up = True
+                    break
                 continue
             if event is _STDOUT_DONE:
                 break
+            if not stall_killing:
+                quiet_since = time.monotonic()
             _apply_child_event(worker, row, event, state)
+        if gave_up:
+            # The process did not die. Close the pipes so a later wake cannot
+            # swap the original in after this file has already been failed.
+            _close_child_pipes(proc)
+            abandon_file(worker, row, log_text='The encode stopped responding.')
+            return None
         try:
             code = proc.wait(timeout=5)
         except subprocess.TimeoutExpired:
@@ -776,7 +905,10 @@ def _run_child(worker, row, locked_pool: bool):
         return None
     # No finished result. Leave the original, drop any partial recycle book,
     # and mark this file failed so the batch can continue.
-    abandon_file(worker, row, log_text=_stderr_text(bucket))
+    if stall_killing:
+        abandon_file(worker, row, log_text='The encode stopped responding.')
+    else:
+        abandon_file(worker, row, log_text=_stderr_text(bucket))
     return None
 
 
