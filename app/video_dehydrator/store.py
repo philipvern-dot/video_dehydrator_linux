@@ -6,7 +6,7 @@ import json
 from datetime import datetime
 from pathlib import Path
 
-from .engine import GIB, app_dir, app_version
+from .engine import CONTINUOUS_INTERVALS, GIB, app_dir, app_version
 
 DEFAULTS = {
     'folder': '',
@@ -26,6 +26,9 @@ DEFAULTS = {
     'dynamicJobs': False,
     'cpuTarget': 100,
     'findLimit': 0,
+    'continuous': False,
+    'continuousFolders': [],
+    'continuousInterval': '24h',
     'listExtra': 0,
     'jobExtra': 0,
     'columnOrder': [],
@@ -86,6 +89,9 @@ def load_settings() -> dict:
         settings['findLimit'] = 0
     if settings['findLimit'] < 0:
         settings['findLimit'] = 0
+    settings['continuous'] = bool(settings.get('continuous'))
+    settings['continuousFolders'] = clean_continuous_folders(settings.get('continuousFolders'))
+    settings['continuousInterval'] = clean_continuous_interval(settings.get('continuousInterval'))
     order = settings.get('columnOrder')
     settings['columnOrder'] = [str(name) for name in order] if isinstance(order, list) else []
     settings['columnWidths'] = clean_column_widths(settings.get('columnWidths'))
@@ -100,6 +106,27 @@ def save_settings(settings: dict) -> None:
     path.parent.mkdir(parents=True, exist_ok=True)
     payload = {key: settings.get(key, DEFAULTS[key]) for key in DEFAULTS}
     path.write_text(json.dumps(payload, indent=2) + '\n', encoding='utf-8')
+
+
+def clean_continuous_folders(value) -> list:
+    if not isinstance(value, list):
+        return []
+    clean = []
+    for item in value:
+        text = str(item or '').strip()
+        if text and text not in clean:
+            clean.append(text)
+        if len(clean) >= 100:
+            break
+    return clean
+
+
+def clean_continuous_interval(value) -> str:
+    text = str(value or '').strip()
+    for ident, _label, _seconds in CONTINUOUS_INTERVALS:
+        if ident == text:
+            return text
+    return '24h'
 
 
 def clean_column_widths(value) -> dict:
@@ -177,6 +204,39 @@ def write_skips(rows) -> None:
             continue
         clean.append({'path': str(row['path']), 'size': size, 'targetKbps': target})
     path.write_text(json.dumps(clean, indent=2) + '\n', encoding='utf-8')
+
+
+FAILURE_LOG_LIMIT = 200
+
+
+def failure_log_path() -> Path:
+    return _path('failure-log.json')
+
+
+def trim_failure_log(rows, record, limit: int = FAILURE_LOG_LIMIT) -> list:
+    clean = [row for row in (rows or []) if isinstance(row, dict) and row.get('source')]
+    if isinstance(record, dict) and record.get('source'):
+        clean.append(record)
+    if len(clean) > limit:
+        clean = clean[-limit:]
+    return clean
+
+
+def append_failure_log(record) -> None:
+    """Keep a failure after Clear issues removes the scan mark."""
+    if not isinstance(record, dict) or not record.get('source'):
+        return
+    path = failure_log_path()
+    rows = []
+    if path.is_file():
+        try:
+            payload = json.loads(path.read_text(encoding='utf-8-sig'))
+        except (OSError, json.JSONDecodeError):
+            payload = []
+        if isinstance(payload, list):
+            rows = payload
+    path.parent.mkdir(parents=True, exist_ok=True)
+    path.write_text(json.dumps(trim_failure_log(rows, record), indent=2) + '\n', encoding='utf-8')
 
 
 def read_faults() -> list:

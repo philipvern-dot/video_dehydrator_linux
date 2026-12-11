@@ -14,7 +14,8 @@ from .engine import (
     add_hold_busy_marker, clean_unfinished_encodes, delete_targets, encode_command, encode_output_paths,
     handbrake_arguments, hold_busy_path, is_leftover_encode_process, unfinished_encode_name,
     recovery_note,
-    FIND_LIMITS, job_count, linux_release_is_update, linux_update_offer, output_path_missing, pass_two_did_not_start,
+    FIND_LIMITS, CONTINUOUS_BATCH, CONTINUOUS_INTERVALS, FolderWalk, continuous_interval_seconds, format_wait_remaining, issue_key,
+    job_count, linux_release_is_update, linux_update_offer, output_path_missing, pass_two_did_not_start,
     CPU_TARGETS, EncodeAdmission, cpu_target_percent, dynamic_lane_count, encoder_threads,
     safe_core_budget, split_core_budget, system_reserve, target_core_budget,
     remove_empty_directory, remove_hold_busy_marker, scan_limit_reached,
@@ -34,7 +35,7 @@ from .recycle import (
     directory_is_empty, make_plan, purge_enabled, purge_file, purge_plexignore,
     remove_recycle_copy, remove_verified_empty, set_purge_enabled, stale_child,
 )
-from .store import clean_column_widths, flatten_rows
+from .store import clean_column_widths, clean_continuous_folders, clean_continuous_interval, flatten_rows, trim_failure_log
 
 
 def check(condition, message):
@@ -185,6 +186,10 @@ def test_rules():
     again['reason'] = 'HandBrake stopped (3).'
     merged = merge_fault([fault], again)
     check(len(merged) == 1 and merged[0]['reason'] == 'HandBrake stopped (3).', 'a later failure replaces the same file')
+    many_faults = []
+    for index in range(31):
+        many_faults = merge_fault(many_faults, {'source': f'/tmp/fault-{index}.mkv', 'reason': 'stopped'})
+    check(len(many_faults) == 31, 'a run of failures keeps every file marked')
     made = make_fault_record('check', '/tmp/does-not-exist.mkv', 'duration changed from 10s to 3s', kbps=200, jobs=1)
     check(made['kind'] == 'check' and made['reason'].startswith('duration changed') and made['name'] == 'does-not-exist.mkv', 'a fault record keeps the kind and the file name')
     ac3_tail = 'decode Last exit=-1094995529 [ac3 @ 00000200d45dad40] incomplete frame | [aist#0:1/ac3 @ 00000200d2731900] [dec:ac3 @ 00000200d45b9b40] corrupt decoded frame | [aist#0:1/ac3 @ 00000200d2731900] [dec:ac3 @ 00000200d45b9b40] Error processing packet in decoder: Invalid data found when processing input | [aist#0:1/ac3 @ 00000200d2731900] [dec:ac3 @ 00000200d45b9b40] Task finished with error code: -1094995529 (Invalid data found when processing input) | [aist#0:1/ac3 @ 00000200d2731900] [dec:ac3 @ 00000200d45b9b40] Terminating thread with return code -1094995529 (Invalid data found when processing input)'
@@ -253,7 +258,7 @@ def test_rules():
     }
     check(linux_update_offer(elsewhere, '1.0.9.5') is None, 'an archive from another site is not installed')
     check(clean_column_widths({'File': 220, 'Size': 'wide', 'Tiny': 10}) == {'File': 220}, 'column widths keep real sizes')
-    check(app_version() == '1.1.3.4', 'app version')
+    check(app_version() == '1.1.4', 'app version')
     window_row = {'source': '/shows/Episode.mkv', 'path': '/shows/Episode.mkv', 'status': 'Bloated', 'audio': ['aac']}
     worker_row = encode_row_snapshot(window_row)
     worker_row['status'] = 'Converting'
@@ -283,6 +288,8 @@ def test_rules():
     check(many == 'Complete. 2 files finished. Saved about 2.00 GiB.', 'complete summary counts a held original as finished')
     check(finish_summary([], 0) == 'Complete. no files finished. Saved about 0 B.', 'complete summary of an empty batch')
     check('Faulty source file stays off until a file fails' in guide, 'guide fault button')
+    check('Continuous sits under Shutdown' in guide, 'guide continuous')
+    check('Clear issues lets those files be scanned again' in guide, 'guide clear issues')
     check('Drag a column edge to change its width' in guide, 'guide column width')
     check('each file has its own bar' in guide, 'guide per-file bars')
     check('already an efficient encode' in guide, 'guide leaves efficient files that will not shrink')
@@ -977,10 +984,143 @@ def test_startup_cleanup():
         shutil.rmtree(root, ignore_errors=True)
 
 
+def _sorted_listing(directory):
+    found = []
+    with os.scandir(directory) as scan:
+        for entry in scan:
+            is_dir = entry.is_dir(follow_symlinks=False)
+            is_file = False if is_dir else entry.is_file(follow_symlinks=False)
+            found.append((entry.name, entry.path, is_dir, is_file))
+    found.sort()
+    return found
+
+
+def test_continuous_walk():
+    check(CONTINUOUS_BATCH == 50, 'continuous takes 50 files')
+    check(continuous_interval_seconds('6h') == 6 * 3600, '6 hour wait')
+    check(continuous_interval_seconds('12h') == 12 * 3600, '12 hour wait')
+    check(continuous_interval_seconds('24h') == 24 * 3600, '24 hour wait')
+    check(continuous_interval_seconds('7d') == 7 * 24 * 3600, 'weekly wait')
+    check(continuous_interval_seconds('30d') == 30 * 24 * 3600, 'monthly wait')
+    check(continuous_interval_seconds('nope') == 24 * 3600, 'an unknown wait is one day')
+    check([item[0] for item in CONTINUOUS_INTERVALS] == ['6h', '12h', '24h', '7d', '30d'], 'wait choices')
+    check(format_wait_remaining(6 * 3600) == '6h', 'a 6 hour wait reads as 6h')
+    check(format_wait_remaining(30) == '1m', 'the last minute of a wait still reads as 1m')
+    check(format_wait_remaining(30 * 24 * 3600) == '30d', 'a month wait reads as 30d')
+    check(format_wait_remaining(90 * 60) == '1h 30m', 'a wait can show hours and minutes')
+    check(clean_continuous_interval('7d') == '7d' and clean_continuous_interval('year') == '24h', 'interval setting')
+    check(clean_continuous_folders([' /tv ', '', '/tv', '/movies']) == ['/tv', '/movies'], 'folder list drops blanks and repeats')
+    check(clean_continuous_folders('nope') == [], 'a bad folder list is empty')
+    kept = trim_failure_log([{'source': '/a.mkv', 'reason': 'old'}], {'source': '/b.mkv', 'reason': 'new'}, limit=2)
+    check([row['source'] for row in kept] == ['/a.mkv', '/b.mkv'], 'the failure log keeps the reason')
+    dropped = trim_failure_log(kept, {'source': '/c.mkv', 'reason': 'newer'}, limit=2)
+    check([row['source'] for row in dropped] == ['/b.mkv', '/c.mkv'], 'the failure log drops the oldest record')
+    root = tempfile.mkdtemp()
+    try:
+        show_a = os.path.join(root, 'A')
+        show_b = os.path.join(root, 'B')
+        season = os.path.join(show_a, 'Season')
+        hold = os.path.join(season, '.vd-originals')
+        os.makedirs(hold)
+        os.makedirs(show_b)
+        for folder, name in ((show_a, 'one.mkv'), (season, 'two.mkv'), (hold, 'old.mkv'), (show_b, 'three.mkv'), (show_b, 'note.txt')):
+            with open(os.path.join(folder, name), 'w', encoding='utf-8') as handle:
+                handle.write('x')
+        walk = FolderWalk([show_a, show_b], True)
+        names = []
+        while True:
+            path = walk.next_file(_sorted_listing)
+            if path is None:
+                break
+            names.append(os.path.basename(path))
+        check(walk.finished(), 'a finished walk still has folders left')
+        check('old.mkv' not in names, 'the holding folder was walked')
+        check(names == ['one.mkv', 'two.mkv', 'note.txt', 'three.mkv'], 'the walk missed a file or changed order')
+        check(names.index('two.mkv') < names.index('note.txt'), 'the second folder started before the first finished')
+        top_only = FolderWalk([show_a], False)
+        top_names = []
+        while True:
+            path = top_only.next_file(_sorted_listing)
+            if path is None:
+                break
+            top_names.append(os.path.basename(path))
+        check(top_names == ['one.mkv'], 'include subfolders off still walked inside')
+        again = FolderWalk([show_a, show_b], True)
+        first = again.next_file(_sorted_listing)
+        resumed = FolderWalk([], True, again.snapshot())
+        rest = []
+        while True:
+            path = resumed.next_file(_sorted_listing)
+            if path is None:
+                break
+            rest.append(path)
+        check(first not in rest, 'continuing the walk visited the same file')
+        check(len(rest) == len(names) - 1, 'continuing the walk skipped a file')
+    finally:
+        shutil.rmtree(root, ignore_errors=True)
+    try:
+        import queue
+        from PySide6.QtCore import QCoreApplication
+        from .ui import ScanWorker
+    except ImportError:
+        return
+    if QCoreApplication.instance() is None:
+        QCoreApplication([])
+    library = tempfile.mkdtemp()
+    try:
+        for name in ('one.mkv', 'two.mkv', 'three.mkv', 'skip.mkv'):
+            with open(os.path.join(library, name), 'w', encoding='utf-8') as handle:
+                handle.write('x')
+        from . import ui as ui_mod
+
+        def fake_ffprobe(_ffprobe, path):
+            return fake_probe(
+                path=path, width=1920, height=1080, size_bytes=8 * 1024 ** 3,
+                duration_sec=3600, video_bitrate=20_000_000, video_codec='h264',
+            )
+
+        original = ui_mod.probe_file
+        ui_mod.probe_file = fake_ffprobe
+        try:
+            blocked = issue_key(os.path.join(library, 'skip.mkv'))
+            worker = ScanWorker(library, False, 'ffprobe', [], threading.Event(), 1, blocked=[blocked])
+            worker.run()
+            events = []
+            while True:
+                try:
+                    events.append(worker.events.get_nowait())
+                except queue.Empty:
+                    break
+            done = events[-1][1][0]
+            hits = [event[1][0]['path'] for event in events if event[0] == 'hit']
+            check(done['hits'] == 1 and len(hits) == 1, 'the first batch did not stop at one file')
+            check(issue_key(hits[0]) != blocked, 'a marked file was listed')
+            check(done.get('resume'), 'a stopped walk forgot where it was')
+            follow = ScanWorker('', False, 'ffprobe', [], threading.Event(), 0, resume=done['resume'], blocked=[blocked])
+            follow.run()
+            more = []
+            while True:
+                try:
+                    more.append(follow.events.get_nowait())
+                except queue.Empty:
+                    break
+            more_done = more[-1][1][0]
+            more_hits = [event[1][0]['path'] for event in more if event[0] == 'hit']
+            check(hits[0] not in more_hits, 'the next batch probed the same file')
+            check(len(more_hits) == 2, 'the next batch did not find the remaining files')
+            check(int(done.get('issues') or 0) + int(more_done.get('issues') or 0) == 1, 'a marked file was scanned')
+            check(more_done.get('walk_done'), 'the second batch did not finish the walk')
+        finally:
+            ui_mod.probe_file = original
+    finally:
+        shutil.rmtree(library, ignore_errors=True)
+
+
 def main():
     test_rules()
     test_duration_basis()
     test_recycle()
+    test_continuous_walk()
     test_scan_posts_events()
     test_encode_child()
     test_startup_cleanup()

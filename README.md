@@ -1,10 +1,18 @@
 # Video Dehydrator for Linux
 
-This is the Linux copy of Video Dehydrator 1.1.3.4. It does the same jobs as the Windows program: scan a folder, shrink videos that are too big for their picture size, check the new file, and keep or delete the original. The window is a normal desktop window. It runs on Ubuntu and on other desktops that can show a Qt window.
+This is the Linux copy of Video Dehydrator 1.1.4. It does the same jobs as the Windows program: scan a folder, shrink videos that are too big for their picture size, check the new file, and keep or delete the original. The window is a normal desktop window. It runs on Ubuntu and on other desktops that can show a Qt window.
 
 The picture rules match Windows 1.0.10: the same x265 medium two-pass rates and the same audio copy. A file made on this computer will not be byte-for-byte the same as a file made on the Windows PC. The target rate is the same, so the size and the kind of picture stay the same.
 
 The Windows program stays in the `windows` folder. This copy does not change it.
+
+Continuous, under Shutdown computer upon completion, keeps scanning a list of folders. Optimize takes 50 files, converts them, and then keeps looking from where that walk stopped. When nothing is left, it waits 6 hours, 12 hours, 24 hours, 7 days, or 30 days, and scans from the first folder again. The computer stays awake while that is running. Closing the window stops it. A file that fails the encode or the end check stays off later scans until Clear issues. The reason is kept in `app/failure-log.json`.
+
+## What's new in 1.1.4
+
+Continuous, under Shutdown computer upon completion, keeps scanning a list of folders. Check it, add the folders, and choose how long to wait. Optimize takes 50 files, converts them, and keeps looking from where that walk stopped. When nothing is left, it waits 6 hours, 12 hours, 24 hours, 7 days, or 30 days, then scans from the first folder again. The computer stays awake while this is running. Closing the window stops it. Opening the program again does not start it.
+
+A file that fails the encode or the end check stays off later scans until Clear issues. The reason, the probe, and the HandBrake notes stay in `app/failure-log.json`.
 
 ## What's new in 1.1.3.4
 

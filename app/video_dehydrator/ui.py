@@ -22,7 +22,7 @@ from PySide6.QtCore import QEvent, Qt, QThread, QTimer, Signal
 from PySide6.QtGui import QColor, QIcon, QPainter, QPen, QPixmap
 from PySide6.QtWidgets import (
     QAbstractItemView, QApplication, QCheckBox, QComboBox, QDialog, QFileDialog, QFrame, QHBoxLayout,
-    QHeaderView, QLabel, QLineEdit, QMainWindow, QMessageBox, QPlainTextEdit,
+    QHeaderView, QLabel, QLineEdit, QListWidget, QMainWindow, QMessageBox, QPlainTextEdit,
     QProgressBar, QPushButton, QScrollArea, QSizePolicy, QSplitter, QTableWidget,
     QTableWidgetItem, QTextBrowser, QVBoxLayout, QWidget,
 )
@@ -38,7 +38,8 @@ from .engine import (
     format_budget_gib, format_byte_size, format_clock, format_eta_text, finish_summary, format_force_report, format_remaining_time,
     format_over_ratio, format_rate,
     lane_bar_text, lane_pass_name, job_view_height,
-    is_video_file, FIND_LIMITS,
+    is_video_file, FIND_LIMITS, CONTINUOUS_BATCH, CONTINUOUS_INTERVALS,
+    FolderWalk, continuous_interval_seconds, format_wait_remaining, issue_key,
     batch_count_text, batch_wall_seconds, delete_targets, encode_cushion_seconds, encode_rate, job_count, live_encode_rate,
     CPU_TARGETS, EncodeAdmission, cpu_target_percent, dynamic_lane_count, processor_layout, split_core_budget, target_core_budget,
     mean_sample, median_sample, merge_skip_row, missing_tools, nearest_budget_anchor,
@@ -51,7 +52,7 @@ from .engine import (
 from .recycle import RecycleBook, set_purge_enabled
 from .filejob import apply_pass, reset_clock, run_isolated_file
 from .store import (
-    load_settings, read_faults, read_pending, read_skips, save_settings,
+    append_failure_log, failure_log_path, load_settings, read_faults, read_pending, read_skips, save_settings,
     write_faults, write_pending, write_skips,
 )
 
@@ -137,7 +138,7 @@ class ScanWorker(threading.Thread):
     reading a file name.
     """
 
-    def __init__(self, root, recurse, ffprobe, skips, cancel, limit=0):
+    def __init__(self, root, recurse, ffprobe, skips, cancel, limit=0, roots=None, resume=None, blocked=None):
         super().__init__(name='vd-scan', daemon=True)
         self.root = root
         self.recurse = recurse
@@ -146,6 +147,10 @@ class ScanWorker(threading.Thread):
         self.cancel = cancel
         self.limit = int(limit or 0)
         self.events = queue.Queue()
+        if roots is None:
+            roots = [root] if str(root or '').strip() else []
+        self.walk = FolderWalk(roots, recurse, resume)
+        self.blocked = {issue_key(path) for path in (blocked or []) if issue_key(path)}
 
     def _post(self, kind, *payload):
         self.events.put((kind, payload))
@@ -169,58 +174,56 @@ class ScanWorker(threading.Thread):
         return found
 
     def run(self):
-        stats = {'seen': 0, 'hits': 0, 'errors': 0, 'ignored': 0, 'cancelled': False}
+        stats = {'seen': 0, 'hits': 0, 'errors': 0, 'ignored': 0, 'issues': 0, 'cancelled': False}
+        walk = self.walk
         try:
-            stack = [self.root]
-            while stack:
+            while True:
                 if self.cancel.is_set():
                     stats['cancelled'] = True
                     break
-                directory = stack.pop()
-                for name, path, is_dir, is_file in self._list_dir(directory, stats):
-                    if self.cancel.is_set():
-                        stats['cancelled'] = True
-                        stack = []
-                        break
-                    if is_dir:
-                        if name == '.vd-originals':
-                            continue
-                        if self.recurse:
-                            stack.append(path)
-                        continue
-                    if not is_file or not is_video_file(path):
-                        continue
-                    stats['seen'] += 1
-                    self._post('progress', stats['seen'], stats['hits'], name)
-                    try:
-                        probe = probe_file(self.ffprobe, path)
-                        decision = bloat_decision(probe)
-                    except Exception:
-                        stats['errors'] += 1
-                        continue
-                    kind = decision['decision']
-                    if kind == 'bloated':
-                        status = 'Bloated'
-                    elif kind == 'shrink':
-                        status = 'Can shrink'
-                    else:
-                        if kind == 'within' and 'would not be smaller' in str(decision.get('reason') or ''):
-                            stats['marked'] = stats.get('marked', 0) + 1
-                        continue
-                    if remembered_skip(self.skips, path, probe.size_bytes, decision['target_kbps'] or 0):
-                        stats['ignored'] += 1
-                        continue
-                    stats['hits'] += 1
-                    if status == 'Can shrink':
-                        stats['shrink'] = stats.get('shrink', 0) + 1
-                    self._post('hit', row_from_probe(path, probe, decision, status))
-                    if scan_limit_reached(stats['hits'], self.limit):
-                        stats['limited'] = True
-                        stack = []
-                        break
-                if stats.get('limited'):
+                path = walk.next_file(lambda directory: self._list_dir(directory, stats))
+                if path is None:
+                    break
+                if not is_video_file(path):
+                    continue
+                if issue_key(path) in self.blocked:
+                    stats['issues'] += 1
+                    continue
+                name = os.path.basename(path)
+                stats['seen'] += 1
+                self._post('progress', stats['seen'], stats['hits'], name)
+                try:
+                    probe = probe_file(self.ffprobe, path)
+                    decision = bloat_decision(probe)
+                except Exception:
+                    stats['errors'] += 1
+                    continue
+                kind = decision['decision']
+                if kind == 'bloated':
+                    status = 'Bloated'
+                elif kind == 'shrink':
+                    status = 'Can shrink'
+                else:
+                    if kind == 'within' and 'would not be smaller' in str(decision.get('reason') or ''):
+                        stats['marked'] = stats.get('marked', 0) + 1
+                    continue
+                if remembered_skip(self.skips, path, probe.size_bytes, decision['target_kbps'] or 0):
+                    stats['ignored'] += 1
+                    continue
+                stats['hits'] += 1
+                if status == 'Can shrink':
+                    stats['shrink'] = stats.get('shrink', 0) + 1
+                self._post('hit', row_from_probe(path, probe, decision, status))
+                if scan_limit_reached(stats['hits'], self.limit):
+                    stats['limited'] = True
                     break
         finally:
+            # A stopped scan does not keep its place. The next Optimize starts over.
+            if stats.get('cancelled') or walk.finished():
+                stats['resume'] = None
+            else:
+                stats['resume'] = walk.snapshot()
+            stats['walk_done'] = stats['resume'] is None and not stats.get('cancelled')
             self._post('done', dict(stats))
 
 
@@ -973,8 +976,15 @@ class MainWindow(QMainWindow):
         self.pending = read_pending()
         self.skips = read_skips()
         self.work = 'idle'
+        self.continuous_run = False
+        self.continuous_resume = None
+        self._wait_deadline = 0
+        self._failure_log_noted = False
         self.cancel = threading.Event()
         self.worker = None
+        self._wait_clock = QTimer(self)
+        self._wait_clock.setInterval(1000)
+        self._wait_clock.timeout.connect(self._show_wait_status)
         self._convert_timer = QTimer(self)
         self._convert_timer.setInterval(50)
         self._convert_timer.timeout.connect(self._drain_convert_events)
@@ -996,6 +1006,8 @@ class MainWindow(QMainWindow):
         self._build()
         self._load_pending_rows()
         self.loading = False
+        if self.continuous.isChecked() and self.shutdown.isChecked():
+            self.shutdown.setChecked(False)
         self._refresh()
         missing = missing_tools()
         if missing:
@@ -1003,6 +1015,8 @@ class MainWindow(QMainWindow):
         else:
             self.log('Ready. Choose a folder, then click Scan.', 'text')
             self.log('Scan lists videos that are too big for their picture size. The Budgets row starts on Recommended.', 'text')
+            if self.continuous.isChecked():
+                self.log('Continuous is on. Add folders under that box, then click Optimize.', 'text')
         self._refresh_fault_button()
         self.status.setText('Ready')
         self._install_window_gc()
@@ -1137,12 +1151,48 @@ class MainWindow(QMainWindow):
         self.detailed.setChecked(bool(self.settings.get('detailed')))
         self.shutdown = QCheckBox('Shutdown computer upon completion')
         self.shutdown.setChecked(bool(self.settings.get('shutdown')))
+        self.continuous = QCheckBox('Continuous')
+        self.continuous.setChecked(bool(self.settings.get('continuous')))
         self.auto.toggled.connect(self.on_auto)
         self.recycle.toggled.connect(self.on_recycle)
         for box in (self.reencode, self.detailed, self.shutdown, self.subfolders):
             box.toggled.connect(self.persist)
-        for box in (self.auto, self.recycle, self.reencode, self.detailed, self.shutdown):
+        self.continuous.toggled.connect(self._continuous_toggled)
+        for box in (self.auto, self.recycle, self.reencode, self.detailed, self.shutdown, self.continuous):
             options_layout.addWidget(box)
+        self.continuous_panel = QWidget()
+        panel = QVBoxLayout(self.continuous_panel)
+        panel.setContentsMargins(22, 0, 0, 0)
+        interval_row = QHBoxLayout()
+        interval_label = QLabel('Rescan')
+        self.interval_box = QComboBox()
+        for key, label, _seconds in CONTINUOUS_INTERVALS:
+            self.interval_box.addItem(label, key)
+        saved_interval = str(self.settings.get('continuousInterval') or '24h')
+        interval_index = self.interval_box.findData(saved_interval)
+        self.interval_box.setCurrentIndex(interval_index if interval_index >= 0 else self.interval_box.findData('24h'))
+        self.interval_box.currentIndexChanged.connect(self.persist)
+        interval_row.addWidget(interval_label)
+        interval_row.addWidget(self.interval_box)
+        interval_row.addStretch(1)
+        panel.addLayout(interval_row)
+        self.folder_list = QListWidget()
+        self.folder_list.setSelectionMode(QAbstractItemView.ExtendedSelection)
+        for folder in self.settings.get('continuousFolders') or []:
+            self.folder_list.addItem(str(folder))
+        self.folder_list.setMinimumHeight(72)
+        self.folder_list.setMaximumHeight(140)
+        folder_buttons = QHBoxLayout()
+        self.add_folder_button = QPushButton('Add folder')
+        self.remove_folder_button = QPushButton('Remove')
+        self.add_folder_button.clicked.connect(self._add_continuous_folder)
+        self.remove_folder_button.clicked.connect(self._remove_continuous_folder)
+        folder_buttons.addWidget(self.add_folder_button)
+        folder_buttons.addWidget(self.remove_folder_button)
+        folder_buttons.addStretch(1)
+        panel.addWidget(self.folder_list)
+        panel.addLayout(folder_buttons)
+        options_layout.addWidget(self.continuous_panel)
         budget_row = QHBoxLayout()
         self.budget_boxes = {}
         picks = {}
@@ -1170,7 +1220,10 @@ class MainWindow(QMainWindow):
             budget_row.addWidget(box)
         self.clear_skips_button = QPushButton('Clear skips')
         self.clear_skips_button.clicked.connect(self.clear_skips)
+        self.clear_issues_button = QPushButton('Clear issues')
+        self.clear_issues_button.clicked.connect(self.clear_issues)
         budget_row.addStretch(1)
+        budget_row.addWidget(self.clear_issues_button)
         budget_row.addWidget(self.clear_skips_button)
         options_layout.addLayout(budget_row)
         self.options_scroll = QScrollArea()
@@ -1179,6 +1232,7 @@ class MainWindow(QMainWindow):
         self.options_scroll.setWidget(options_page)
         self.options_scroll.setMinimumHeight(96)
         self.options_scroll.setSizePolicy(QSizePolicy.Expanding, QSizePolicy.Preferred)
+        self._apply_continuous_panel()
 
         actions = QHBoxLayout()
         self.scan_button = QPushButton('Scan')
@@ -1383,6 +1437,9 @@ class MainWindow(QMainWindow):
             'reencodeAudio': self.reencode.isChecked(),
             'detailed': self.detailed.isChecked(),
             'shutdown': self.shutdown.isChecked(),
+            'continuous': self.continuous.isChecked(),
+            'continuousFolders': self._continuous_folder_list(),
+            'continuousInterval': str(self.interval_box.currentData() or '24h'),
             'budgets': budget_pick_pack(),
             'purgeRecycle': self.recycle.isChecked(),
             'jobs': job_count(self.jobs_box.currentData()),
@@ -1407,6 +1464,12 @@ class MainWindow(QMainWindow):
             self.reencode: 'Turn audio that cannot be copied, such as Windows Media Audio, into AAC.',
             self.detailed: 'List each encode step. The percent stays on the bar.',
             self.shutdown: 'Turn the computer off after Optimize finishes. You get one minute to cancel.',
+            self.continuous: 'Keep scanning the folders below. Optimize takes 50 files, converts them, then keeps looking. When nothing is left, it waits and scans again. The computer stays on. Closing the window stops it.',
+            self.interval_box: 'How long to wait after a full pass finds nothing left to convert. Once a week is 7 days. Once a month is 30 days.',
+            self.folder_list: 'Folders Continuous scans, from top to bottom. Include subfolders applies to each one. Scan still uses the folder box at the top.',
+            self.add_folder_button: 'Add a folder to the continuous list.',
+            self.remove_folder_button: 'Remove the selected folders from the continuous list.',
+            self.clear_issues_button: 'Let failed files be scanned again. The failure log stays in app/failure-log.json.',
             self.clear_skips_button: 'Forget files skipped because the new copy was larger. Scan again to list them.',
             self.scan_button: 'List videos that are too big for their picture size.',
             self.convert_button: 'Shrink the checked bloated, can-shrink, failed, and skipped files.',
@@ -1756,6 +1819,185 @@ class MainWindow(QMainWindow):
         self.rows = [row for row in self.rows if row.get('pending_id')]
         self.refill()
 
+    def _apply_continuous_panel(self):
+        shown = self.continuous.isChecked()
+        self.continuous_panel.setVisible(shown)
+        if hasattr(self, 'options_scroll'):
+            self.options_scroll.setMinimumHeight(240 if shown else 96)
+
+    def _continuous_toggled(self):
+        self._apply_continuous_panel()
+        if self.continuous.isChecked() and self.shutdown.isChecked():
+            self.shutdown.setChecked(False)
+        self._refresh()
+        self.persist()
+
+    def _continuous_folder_list(self):
+        folders = []
+        for index in range(self.folder_list.count()):
+            text = self.folder_list.item(index).text().strip()
+            if text and text not in folders:
+                folders.append(text)
+        return folders
+
+    def _existing_continuous_folders(self):
+        return [path for path in self._continuous_folder_list() if os.path.isdir(path)]
+
+    def _issue_paths(self):
+        return [row.get('source') for row in (self.faults or []) if isinstance(row, dict) and row.get('source')]
+
+    def _add_continuous_folder(self):
+        if self.work != 'idle':
+            return
+        current = self.folder_list.currentItem()
+        seed = current.text() if current else self.folder.text()
+        path = QFileDialog.getExistingDirectory(self, 'Add folder', seed)
+        if not path:
+            return
+        if path not in self._continuous_folder_list():
+            self.folder_list.addItem(path)
+        self.persist()
+        self._refresh()
+
+    def _remove_continuous_folder(self):
+        if self.work != 'idle':
+            return
+        for item in list(self.folder_list.selectedItems()):
+            self.folder_list.takeItem(self.folder_list.row(item))
+        self.persist()
+        self._refresh()
+
+    def _stop_wait_clock(self):
+        self._wait_clock.stop()
+        self._wait_deadline = 0
+
+    def _end_continuous(self):
+        self.continuous_run = False
+        self.continuous_resume = None
+        self._stop_wait_clock()
+        self.work = 'idle'
+        self.awake.stop()
+        self._refresh()
+
+    def _start_continuous(self):
+        if self.work != 'idle':
+            return
+        folders = self._continuous_folder_list()
+        if not folders:
+            QMessageBox.warning(self, 'Video Dehydrator', 'Add a folder, then click Optimize.')
+            return
+        existing = self._existing_continuous_folders()
+        if not existing:
+            QMessageBox.warning(self, 'Video Dehydrator', 'Choose a folder that exists.')
+            return
+        if missing_tools():
+            QMessageBox.warning(self, 'Video Dehydrator', 'FFmpeg and HandBrake need to be in the tools folder.')
+            return
+        if not self.auto_ask():
+            return
+        missing = [path for path in folders if path not in existing]
+        self.continuous_run = True
+        self.continuous_resume = None
+        label = self.interval_box.currentText()
+        lowered = label[:1].lower() + label[1:]
+        word = 'folder' if len(existing) == 1 else 'folders'
+        self.log(
+            f'Continuous is on. Each pass takes {CONTINUOUS_BATCH} files from {len(existing)} {word}, then keeps looking. '
+            f'When nothing is left, the next scan is {lowered}.',
+            'text',
+        )
+        if missing:
+            self.log('Skipping folders that are not there: ' + '; '.join(missing), 'text')
+        self._continuous_scan()
+
+    def _continuous_scan(self):
+        if not self.continuous_run:
+            return
+        self.persist()
+        self.cancel.clear()
+        self.rows = [row for row in self.rows if row.get('pending_id')]
+        self.refill()
+        self.work = 'scan'
+        self.awake.start()
+        self.status.setText('Listing videos...')
+        resume = self.continuous_resume
+        roots = [] if resume else self._existing_continuous_folders()
+        self.worker = ScanWorker(
+            '', self.subfolders.isChecked(), str(self.tools['ffprobe']), self.skips, self.cancel,
+            CONTINUOUS_BATCH, roots=roots, resume=resume, blocked=self._issue_paths(),
+        )
+        self._scan_timer.start()
+        self.worker.start()
+        self._refresh()
+
+    def _continuous_after_scan(self, stats):
+        if stats.get('cancelled'):
+            self._end_continuous()
+            self.status.setText('Scan stopped')
+            self.log('Scan stopped.', 'text')
+            return
+        self.continuous_resume = stats.get('resume')
+        self._log_scan_notes(stats)
+        self.refill()
+        chosen = [row for row in self.rows if row.get('checked') and row.get('status') in CONVERTIBLE]
+        if chosen:
+            found = len(chosen)
+            word = 'file' if found == 1 else 'files'
+            shrink = int(stats.get('shrink') or 0)
+            if self.continuous_resume:
+                self.log(f'Found {found} {word}. Converting them, then looking for more.', 'text')
+            else:
+                self.log(f'Found {found} {word}. Converting them.', 'text')
+            if shrink:
+                self.log(f'{shrink} of those are under the line, and the picture can still shrink.', 'text')
+            self._start_convert(chosen, force=False)
+            return
+        if self.continuous_resume:
+            self.log('No checked files in this batch. Looking further.', 'text')
+            self._continuous_scan()
+            return
+        self._begin_continuous_wait()
+
+    def _begin_continuous_wait(self):
+        seconds = continuous_interval_seconds(self.interval_box.currentData())
+        self._wait_deadline = time.monotonic() + seconds
+        self.work = 'wait'
+        self.awake.start()
+        label = self.interval_box.currentText()
+        lowered = label[:1].lower() + label[1:]
+        self.log(f'Nothing left to convert. The next scan is {lowered}.', 'text')
+        self._show_wait_status()
+        if self.work == 'wait':
+            self._wait_clock.start()
+        self._refresh()
+
+    def _show_wait_status(self):
+        if self.work != 'wait' or not self.continuous_run:
+            self._wait_clock.stop()
+            return
+        left = int(self._wait_deadline - time.monotonic())
+        if left <= 0:
+            self._wait_clock.stop()
+            self.continuous_resume = None
+            self.log('Starting the next continuous scan.', 'text')
+            self._continuous_scan()
+            return
+        self.status.setText(f'Next scan in {format_wait_remaining(left)}.')
+
+    def _log_scan_notes(self, stats):
+        if stats.get('ignored'):
+            self.log(f"{stats['ignored']} files stayed off the list because a smaller copy was not smaller last time.", 'text')
+        marked = int(stats.get('marked') or 0)
+        if marked == 1:
+            self.log('1 file stayed off the list because a new copy would not be smaller.', 'text')
+        elif marked > 1:
+            self.log(f'{marked} files stayed off the list because a new copy would not be smaller.', 'text')
+        issues = int(stats.get('issues') or 0)
+        if issues == 1:
+            self.log('1 file stayed off the list because it is marked as an issue.', 'text')
+        elif issues > 1:
+            self.log(f'{issues} files stayed off the list because they are marked as issues.', 'text')
+
     def scan(self):
         if self.work != 'idle':
             return
@@ -1773,7 +2015,10 @@ class MainWindow(QMainWindow):
         self.work = 'scan'
         self.awake.start()
         self.status.setText('Listing videos...')
-        self.worker = ScanWorker(root, self.subfolders.isChecked(), str(self.tools['ffprobe']), self.skips, self.cancel, int(self.find_box.currentData() or 0))
+        self.worker = ScanWorker(
+            root, self.subfolders.isChecked(), str(self.tools['ffprobe']), self.skips, self.cancel,
+            int(self.find_box.currentData() or 0), blocked=self._issue_paths(),
+        )
         self._scan_timer.start()
         self.worker.start()
         self._refresh()
@@ -1797,6 +2042,9 @@ class MainWindow(QMainWindow):
         self.status.setText(f'Listing videos... {seen} seen, {hits} listed. {name}')
 
     def scan_finished(self, stats):
+        if self.continuous_run:
+            self._continuous_after_scan(stats)
+            return
         self.work = 'idle'
         self.awake.stop()
         if stats.get('cancelled'):
@@ -1808,13 +2056,7 @@ class MainWindow(QMainWindow):
             self.log(f"Scan finished. {stats['seen']} videos seen, {stats['hits']} listed.", 'ok')
             if shrink:
                 self.log(f'{shrink} of those are under the line, and the picture can still shrink.', 'text')
-            if stats.get('ignored'):
-                self.log(f"{stats['ignored']} files stayed off the list because a smaller copy was not smaller last time.", 'text')
-            marked = int(stats.get('marked') or 0)
-            if marked == 1:
-                self.log('1 file stayed off the list because a new copy would not be smaller.', 'text')
-            elif marked > 1:
-                self.log(f'{marked} files stayed off the list because a new copy would not be smaller.', 'text')
+            self._log_scan_notes(stats)
             if stats.get('limited'):
                 found = int(stats.get('hits') or 0)
                 word = 'file' if found == 1 else 'files'
@@ -1858,6 +2100,9 @@ class MainWindow(QMainWindow):
 
     def convert(self):
         if self.work != 'idle':
+            return
+        if self.continuous.isChecked():
+            self._start_continuous()
             return
         chosen = [row for row in self.rows if row['checked'] and row['status'] in CONVERTIBLE]
         if not chosen:
@@ -1974,8 +2219,13 @@ class MainWindow(QMainWindow):
     def convert_finished(self, payload):
         if self.work != 'encode':
             return
-        self.work = 'idle'
-        self.awake.stop()
+        keep_going = self.continuous_run and not payload.get('cancelled') and not payload.get('stopped_after')
+        if not keep_going:
+            self.continuous_run = False
+            self.continuous_resume = None
+            self._stop_wait_clock()
+            self.work = 'idle'
+            self.awake.stop()
         self.set_lanes([])
         self.progress.setValue(0)
         self.progress.setVisible(True)
@@ -1997,6 +2247,17 @@ class MainWindow(QMainWindow):
             self.status.setText(text)
             self.log(text, 'ok')
         opened_steps = self.show_recycle_problems(payload['book'])
+        if keep_going:
+            if opened_steps:
+                self._end_continuous()
+                self.log('The manual steps are open, so Continuous stopped. The computer stays on.', 'text')
+                return
+            if self.continuous_resume:
+                self.log('Looking for the next files.', 'text')
+                self._continuous_scan()
+            else:
+                self._begin_continuous_wait()
+            return
         if not payload.get('cancelled') and not payload.get('stopped_after'):
             if self.shutdown.isChecked() and opened_steps:
                 self.log('The manual steps are open, so the computer stays on.', 'text')
@@ -2085,6 +2346,13 @@ class MainWindow(QMainWindow):
     def request_cancel(self):
         if self.work == 'idle':
             return
+        if self.work == 'wait':
+            self._end_continuous()
+            self.status.setText('Continuous stopped')
+            self.log('Continuous stopped. The computer stays on.', 'text')
+            return
+        self.continuous_run = False
+        self._stop_wait_clock()
         self.cancel.set()
         self.status.setText('Stopping...')
 
@@ -2501,6 +2769,30 @@ class MainWindow(QMainWindow):
         write_skips(self.skips)
         self.log(f'Forgot {count} skipped files. Scan again to list them.', 'text')
 
+    def clear_issues(self):
+        count = len(self._issue_paths())
+        if count < 1:
+            return
+        word = 'file' if count == 1 else 'files'
+        answer = QMessageBox.question(
+            self,
+            'Video Dehydrator',
+            f'Forget {count} failed {word} so the next scan can list them?\n\nThe failure log stays in app/failure-log.json.',
+        )
+        if answer != QMessageBox.Yes:
+            return
+        self._clear_issue_marks()
+
+    def _clear_issue_marks(self):
+        count = len(self._issue_paths())
+        self.faults = []
+        write_faults(self.faults)
+        self._refresh_fault_button()
+        self._refresh()
+        if count:
+            word = 'file' if count == 1 else 'files'
+            self.log(f'Cleared {count} issue {word}. The next scan can list them. The failure log stays in app/failure-log.json.', 'text')
+
     def _refresh_fault_button(self):
         count = len(self.faults or [])
         self.fault_button.setEnabled(count > 0)
@@ -2520,9 +2812,13 @@ class MainWindow(QMainWindow):
             return
         self.faults = merge_fault(self.faults, record)
         write_faults(self.faults)
+        append_failure_log(record)
         self._refresh_fault_button()
         name = record.get('name') or 'file'
-        self.log(f'Faulty source file: {name}. The red button can open a GitHub report.', 'err')
+        self.log(f'Faulty source file: {name}. It stays off later scans until Clear issues.', 'err')
+        if not self._failure_log_noted:
+            self._failure_log_noted = True
+            self.log(f'The failure log is {failure_log_path()}.', 'text')
 
     def show_faults(self):
         records = [row for row in (self.faults or []) if isinstance(row, dict) and row.get('source')]
@@ -2540,7 +2836,8 @@ class MainWindow(QMainWindow):
         layout.addWidget(QLabel(
             f'{count} {word} failed the encode or the end check. The original stayed in place.\n\n'
             'Open GitHub report fills in a new issue with the path, the probe, the failure, the encode command, and the HandBrake notes. '
-            'You submit it on the GitHub page. This program does not send it. The same report is copied, in case the page cuts it off.'
+            'You submit it on the GitHub page. This program does not send it. The same report is copied, in case the page cuts it off. '
+            'These files stay off later scans until you click Clear issues. The failure log stays in app/failure-log.json.'
         ))
         listing = QPlainTextEdit()
         listing.setReadOnly(True)
@@ -2575,13 +2872,11 @@ class MainWindow(QMainWindow):
         answer = QMessageBox.question(
             self,
             'Faulty source file',
-            'The GitHub page is open and the report is on the clipboard.\n\nTurn the alert off after you submit the issue?',
+            'The GitHub page is open and the report is on the clipboard.\n\nTurn the alert off after you submit the issue? Those files can be scanned again. The failure log stays.',
         )
         if answer != QMessageBox.Yes:
             return
-        self.faults = []
-        write_faults(self.faults)
-        self._refresh_fault_button()
+        self._clear_issue_marks()
         self.log('Fault report opened. The alert is off.', 'text')
 
     def report_bug(self):
@@ -3034,7 +3329,12 @@ class MainWindow(QMainWindow):
         busy = self.work != 'idle'
         self.scan_button.setEnabled(not busy)
         encoding = self.work == 'encode'
-        self.convert_button.setEnabled((not busy) and any(row['checked'] and row['status'] in CONVERTIBLE for row in self.rows))
+        if self.continuous.isChecked():
+            self.convert_button.setEnabled(not busy)
+            self.convert_button.setToolTip('Scan the continuous folders, convert 50 files, then keep going.')
+        else:
+            self.convert_button.setEnabled((not busy) and any(row['checked'] and row['status'] in CONVERTIBLE for row in self.rows))
+            self.convert_button.setToolTip('Shrink the checked bloated, can-shrink, failed, and skipped files.')
         self.cancel_button.setEnabled(busy)
         self.stop_after_button.setEnabled(encoding)
         self.continue_button.setEnabled(encoding)
@@ -3046,14 +3346,22 @@ class MainWindow(QMainWindow):
         self.jobs_box.setEnabled((not busy) and not self.dynamic_jobs.isChecked())
         self.dynamic_jobs.setEnabled(not busy)
         self.cpu_use.setEnabled((not busy) and self.dynamic_jobs.isChecked())
-        self.find_box.setEnabled(not busy)
+        self.find_box.setEnabled((not busy) and not self.continuous.isChecked())
+        self.continuous.setEnabled(not busy)
+        self.interval_box.setEnabled(not busy)
+        self.add_folder_button.setEnabled(not busy)
+        self.remove_folder_button.setEnabled(not busy)
+        self.folder_list.setEnabled(not busy)
+        self.clear_issues_button.setEnabled(bool(self._issue_paths()))
         self.compare_button.setEnabled(not busy)
         self.undo_button.setEnabled((not busy) and any(os.path.isfile(str(item.get('kept') or '')) for item in self.pending))
-        self.shutdown.setEnabled(not busy)
+        self.shutdown.setEnabled((not busy) and not self.continuous.isChecked())
         self.auto.setEnabled(not busy)
         self.recycle.setEnabled(not busy)
 
     def closeEvent(self, event):
+        self.continuous_run = False
+        self._stop_wait_clock()
         self.cancel.set()
         self.awake.stop()
         self.persist()

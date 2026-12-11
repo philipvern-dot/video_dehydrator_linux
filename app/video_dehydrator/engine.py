@@ -693,14 +693,18 @@ def make_fault_record(kind, source, reason, probe=None, out_probe=None, old_byte
     }
 
 
+# Every failed file stays marked. The GitHub page still shrinks a long report.
+FAULT_MARK_LIMIT = 200
+
+
 def merge_fault(rows, record) -> list:
     source = str((record or {}).get('source') or '')
     if not source:
         return [row for row in (rows or []) if isinstance(row, dict)]
     kept = [row for row in (rows or []) if isinstance(row, dict) and str(row.get('source') or '') != source]
     kept.append(record)
-    if len(kept) > 30:
-        kept = kept[-30:]
+    if len(kept) > FAULT_MARK_LIMIT:
+        kept = kept[-FAULT_MARK_LIMIT:]
     return kept
 
 
@@ -1532,6 +1536,134 @@ class EncodeAdmission:
 
 
 FIND_LIMITS = (5, 10, 25, 50, 100, 500, 1000)
+
+# Continuous Optimize takes this many files, then keeps walking.
+CONTINUOUS_BATCH = 50
+
+# Once a week is 7 days. Once a month is 30 days.
+CONTINUOUS_INTERVALS = (
+    ('6h', 'Every 6 hours', 6 * 60 * 60),
+    ('12h', 'Every 12 hours', 12 * 60 * 60),
+    ('24h', 'Every 24 hours', 24 * 60 * 60),
+    ('7d', 'Once a week', 7 * 24 * 60 * 60),
+    ('30d', 'Once a month', 30 * 24 * 60 * 60),
+)
+
+
+def continuous_interval_seconds(key) -> int:
+    text = str(key or '')
+    for ident, _label, seconds in CONTINUOUS_INTERVALS:
+        if ident == text:
+            return seconds
+    return 24 * 60 * 60
+
+
+def continuous_interval_label(key) -> str:
+    text = str(key or '')
+    for ident, label, _seconds in CONTINUOUS_INTERVALS:
+        if ident == text:
+            return label
+    return 'Every 24 hours'
+
+
+def format_wait_remaining(seconds) -> str:
+    try:
+        left = int(seconds)
+    except (TypeError, ValueError):
+        left = 0
+    if left < 0:
+        left = 0
+    days, rem = divmod(left, 86400)
+    hours, rem = divmod(rem, 3600)
+    minutes = rem // 60
+    if left > 0 and days == 0 and hours == 0 and minutes == 0:
+        minutes = 1
+    parts = []
+    if days:
+        parts.append(f'{days}d')
+    if hours:
+        parts.append(f'{hours}h')
+    if minutes or not parts:
+        parts.append(f'{minutes}m')
+    return ' '.join(parts)
+
+
+def issue_key(path) -> str:
+    text = str(path or '').strip()
+    if not text:
+        return ''
+    return os.path.normpath(text)
+
+
+def _walk_entry(item):
+    if not isinstance(item, (list, tuple)) or len(item) != 4:
+        return None
+    name, path, is_dir, is_file = item
+    return (str(name), str(path), bool(is_dir), bool(is_file))
+
+
+class FolderWalk:
+    """Depth-first walk that can stop and continue later.
+
+    The snapshot is what has not been visited yet. The file just returned
+    is already removed, so a later walk does not probe it again.
+    """
+
+    def __init__(self, roots, recurse, resume=None):
+        self.recurse = bool(recurse)
+        self.roots = []
+        self.stack = []
+        self.pending = []
+        if resume:
+            self.roots = [str(path) for path in (resume.get('roots') or []) if str(path).strip()]
+            self.stack = [str(path) for path in (resume.get('stack') or []) if str(path).strip()]
+            for item in resume.get('pending') or []:
+                entry = _walk_entry(item)
+                if entry is not None:
+                    self.pending.append(entry)
+            return
+        seen = []
+        for root in roots or []:
+            text = str(root or '').strip()
+            if text and text not in seen:
+                seen.append(text)
+        self.roots = seen
+
+    def snapshot(self) -> dict:
+        pending = []
+        for item in self.pending:
+            entry = _walk_entry(item)
+            if entry is not None:
+                pending.append(entry)
+        return {'roots': list(self.roots), 'stack': list(self.stack), 'pending': pending}
+
+    def finished(self) -> bool:
+        return not self.roots and not self.stack and not self.pending
+
+    def next_file(self, list_dir):
+        while True:
+            if not self.pending:
+                if not self.stack:
+                    if not self.roots:
+                        return None
+                    self.stack.append(self.roots.pop(0))
+                directory = self.stack.pop()
+                listed = list_dir(directory)
+                self.pending = []
+                for item in listed or []:
+                    entry = _walk_entry(item)
+                    if entry is not None:
+                        self.pending.append(entry)
+                continue
+            name, path, is_dir, is_file = self.pending.pop(0)
+            if is_dir:
+                if name == '.vd-originals':
+                    continue
+                if self.recurse:
+                    self.stack.append(path)
+                continue
+            if is_file:
+                return path
 
 
 def scan_limit_reached(found, limit) -> bool:
